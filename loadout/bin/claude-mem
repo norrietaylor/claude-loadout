@@ -474,7 +474,9 @@ slug_path() {
 # migrating whatever is there first: to repos/<key>/memory (key given, or
 # from the slug's project path), else local/<slug>/memory. Clones of one
 # repo share a key and so link to the same dir. Migrated files are pending
-# until reviewed, or committed (not pushed) with --commit.
+# until reviewed, or committed (not pushed) with --commit. A host file that
+# differs from the repo copy is kept beside it as <name>.host-<slug>.md, one
+# per clone, and always left pending: which version wins is for review.
 link_one() {
     s=$1 commit=$2 key=${3:-}
     case $s in ''|*[!A-Za-z0-9-]*) note "ignored slug '$s'"; return 0 ;; esac
@@ -495,8 +497,8 @@ link_one() {
             [ -e "$f" ] || continue
             b=${f##*/}
             if [ -e "$target/$b" ] && ! cmp -s "$f" "$target/$b"; then
-                cp -p "$f" "$target/${b%.md}.host.md"
-                note "$s/$b differs from the repo copy; kept host version as ${b%.md}.host.md"
+                cp -p "$f" "$target/${b%.md}.host-$s.md"
+                note "$s/$b differs from the repo copy; kept host version as ${b%.md}.host-$s.md (pending review)"
             elif [ ! -e "$target/$b" ]; then
                 cp -p "$f" "$target/$b"
             fi
@@ -504,9 +506,10 @@ link_one() {
         bak=${XDG_STATE_HOME:-$HOME/.local/state}/claude-loadout/memory-backup/$s-$(date +%Y%m%d%H%M%S)
         mkdir -p "$(dirname "$bak")"
         mv "$host" "$bak"
-        if [ -n "$(g status --porcelain=v1 -uall -- "$r")" ]; then
+        xc=":(exclude)$r/*.host-*.md"
+        if [ -n "$(g status --porcelain=v1 -uall -- "$r" "$xc")" ]; then
             if [ -n "$commit" ]; then
-                g add -A -- "$r" && g commit -q --only -m "memory($s): import from host" -- "$r"
+                g add -A -- "$r" "$xc" && g commit -q --only -m "memory($s): import from host" -- "$r" "$xc"
             else
                 note "$s: existing memories imported as pending (claude-mem review)"
             fi

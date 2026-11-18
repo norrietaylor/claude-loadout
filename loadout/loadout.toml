@@ -2,8 +2,12 @@
 # memories and recent transcripts synced through a private git remote (the
 # "state remote", set up on the host by install.sh / `claude-state init`).
 #
-# Stack after `broker` (`--loadout broker --loadout claude`): broker supplies
-# Claude auth and the github.com rewrite the state clone and push go through.
+# The state clone, push and plugin installs need github.com, and Claude needs
+# auth. Both come from Minimal's Box Egress Proxy: the project declares a
+# GitHub grant and a Claude store secret in its minimal.toml (a loadout cannot
+# declare secrets), and the session is activated with --network own_ip,
+# --credentialed-upstream and an egress allow-list naming the credentialed
+# hosts (see the README).
 #
 # The session finds its project by the git origin of /workbench. Lifecycle
 # hooks move state between the remote and the session; Claude Code hooks on
@@ -33,6 +37,10 @@ patches = [
   # `claude-state init`. Missing on the host: dropped with a warning, and
   # the session starts without synced state.
   { dest = ".config/claude-loadout/remote", source = "~/.config/claude-loadout/remote" },
+
+  # The host's git user.name and user.email, written by install.sh. Missing:
+  # dropped with a warning, and the session commits as claude-session.
+  { dest = ".config/claude-loadout/gitidentity", source = "~/.config/claude-loadout/gitidentity" },
 ]
 
 [vars]

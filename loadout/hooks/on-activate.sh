@@ -9,6 +9,20 @@ say() { echo "claude: $*"; }
 # Abort a stalled transfer instead of holding activation until the timeout.
 export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=15
 
+# --- git identity: the host's, from install.sh, unless the session already
+# has one (another loadout may have set it). Global, so a repository that
+# carries its own identity still wins. cd / first: a worktree's .git file
+# names a host path, and git refuses to run from there.
+idf=$HOME/.config/claude-loadout/gitidentity
+if [ -f "$idf" ] && ! (cd / && git config --global user.email >/dev/null 2>&1); then
+    if n=$(git config --file "$idf" user.name) && e=$(git config --file "$idf" user.email) \
+        && (cd / && git config --global user.name "$n" && git config --global user.email "$e"); then
+        say "git identity: $n <$e>"
+    else
+        say "could not set the git identity from $idf"
+    fi
+fi
+
 # --- state: clone the state remote, link this project's memories as
 # -workbench/memory and copy in its recent transcripts (cwd -> /workbench).
 # claude-state logs its own one-line reason when there is nothing to load.
@@ -22,7 +36,7 @@ fi
 # --- onboarding, and workspace trust only when asked for: trusting
 # /workbench runs the project's own .claude hooks and MCP servers without a
 # prompt, with this session's credentials. Merged into whatever is there
-# (the broker loadout may already have registered MCP servers in this file).
+# (another loadout may already have registered MCP servers in this file).
 cj=$HOME/.claude.json
 [ -s "$cj" ] || echo '{}' > "$cj"
 ver=$(claude --version 2>/dev/null | awk '{print $1}')

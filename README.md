@@ -9,12 +9,12 @@ A [Minimal](https://minimal.dev) loadout that sets up Claude Code in `min` sessi
 
   `discard` deletes. On the host, `keep` commits (signed) and pushes. In a session, `keep` commits and sends the memory to the host on a `session/<name>` branch, along with anything still pending when the session detaches or is destroyed. The host puts what arrives in a review inbox, and only what you keep there is published.
 - **History.** The remote keeps a capped set of recent transcripts per repo. A session gets them at activation and attach, so `/resume` and `claude --resume <id>` work there, and the transcripts it writes come back to the host.
-- **Sandbox settings.** Settings with no host-only hooks or paths, permission mode `auto`, no onboarding prompt, and plugins installed from the marketplaces your settings name.
+- **Sandbox settings.** Settings with no host-only hooks or paths, permission mode `auto`, no onboarding prompt, plugins installed from the marketplaces your settings name, and your host's git author identity.
 
 ## Requirements
 
-- Minimal ≥ 0.7, plus `git`, `jq`, `rsync` and an authenticated `gh` on the host.
-- The `broker` loadout, stacked **before** this one. It supplies Claude auth and routes github.com through the host credential broker, which the state clone, push and plugin installs use.
+- `git`, `jq`, `rsync` and an authenticated `gh` on the host.
+- A Minimal build with the Box Egress Proxy (BEP; `min auth`, `min secret`), so the session reaches GitHub and the Claude API without holding a credential. The state clone, push and plugin installs use GitHub. Each project declares the grants; see [Credentials](#credentials).
 
 ## Install
 
@@ -25,7 +25,7 @@ git clone https://github.com/norrietaylor/claude-loadout ~/src/claude-loadout
 
 `install.sh`:
 
-1. Copies `loadout/` to `~/.config/minimal/loadouts/claude`. Re-run it after every edit.
+1. Copies `loadout/` to `~/.config/minimal/loadouts/claude`. Re-run it after every edit. It also writes your global git `user.name` and `user.email` to `~/.config/claude-loadout/gitidentity`, which a session takes as its git identity unless it already has one.
 2. Runs `claude-state init`, unless you pass `--no-init`. That creates the private repo `$CLAUDE_STATE_REPO` if it is missing, clones it to `$CLAUDE_STATE_DIR`, writes the remote URL to `~/.config/claude-loadout/remote`, and seeds it from `~/.claude/projects`.
 3. Runs `claude-mem setup` if the clone's commits aren't signed yet. It uses an SSH key, `~/.ssh/id_ed25519.pub` by default. If it fails, run `claude-mem setup <key.pub>` and then re-run `install.sh`.
 4. Links `claude-mem` and `claude-state` into `~/.local/bin` (or `$CLAUDE_LOADOUT_BIN_DIR`), so you can run them on the host. A file of that name it didn't create is left alone.
@@ -33,11 +33,49 @@ git clone https://github.com/norrietaylor/claude-loadout ~/src/claude-loadout
 
 `install.sh --uninstall` removes only those links and hook entries. The loadout, the clone and the remote stay.
 
-Then:
+### Credentials
+
+Sign in once on the host, and store a Claude token for the proxy:
 
 ```sh
-min session activate --loadout broker --loadout claude
+min auth login                                  # GitHub, kept in the host keychain
+claude setup-token                              # prints a long-lived Claude token
+min secret set claude-oauth --preset anthropic  # paste the token; writes the api.anthropic.com rule
 ```
+
+A loadout cannot declare secrets, so each project that uses this loadout declares them in its `minimal.toml`:
+
+```toml
+[defaults.session.secrets.GH_TOKEN]
+source = "broker"
+scopes = ["github:user-token"]
+
+[defaults.session.secrets.CLAUDE_CODE_OAUTH_TOKEN]
+source = "store"
+store = "keychain"
+id = "claude-oauth"
+
+[defaults.session.network.bep]
+steering = "proxy_env"
+# Hosts the box reaches directly. Under proxy_env every other HTTPS request
+# goes to the proxy, which refuses any host it holds no credential for:
+# list here what plugins' MCP servers, web fetches and registries need.
+no_proxy = []
+```
+
+`source = "broker"` is BEP's name for the GitHub grant it mints from your `min auth` sign-in. `min box spec` in the project shows both grants and `steering proxy_env`. The box holds only sealed handles, which the proxy swaps for the real credentials on the way out.
+
+The proxy sends a stored secret only to hosts the box's egress allows, and a box that shares the host's network (`host_ip`, the default) on a VM host cannot have an allow-list. So activate with its own address, allow everything, and name the credentialed hosts:
+
+```sh
+min session activate --loadout claude --network own_ip --credentialed-upstream \
+  --allow-subnets 0.0.0.0/0 \
+  --allow-dns-hosts github.com --allow-dns-hosts api.github.com \
+  --allow-dns-hosts uploads.github.com --allow-dns-hosts codeload.github.com \
+  --allow-dns-hosts api.anthropic.com
+```
+
+`--credentialed-upstream` lets the box reach the proxy. Once an allow-list exists, the GitHub hosts must be on it too. `min box audit <session>` lists what the proxy admitted and refused.
 
 If your session shell is bash rather than zsh, or doesn't put `~/.local/bin` first on PATH, source `~/.config/claude-loadout/shellrc.sh` from its rc. Otherwise the exit-time review wrapper isn't picked up.
 
@@ -68,7 +106,7 @@ Host memories publish through `claude-mem keep`, as before.
 
 ### Trust boundary
 
-A session gets the broker's GitHub credential, so it can push anywhere you can, including the state remote's `main`. Nothing on GitHub can tell its pushes from yours. The host therefore treats everything a session produces as untrusted:
+A session gets your GitHub access through BEP's `github:user-token` grant, so it can push anywhere you can, including the state remote's `main`. Nothing on GitHub can tell its pushes from yours. The host therefore treats everything a session produces as untrusted:
 
 - **`main`.** The host signs its commits. `claude-mem sync` refuses any upstream commit touching a checked-out path unless it is signed by a key in `~/.config/claude-loadout/allowed_signers`. That file lives only on the host. Add your other machines' keys there.
 - **Session memories.** They arrive only through `recover`, which takes plain `*.md` blobs from `repos/<key>/memory/` and `local/<slug>/memory/` on `session/<name>` branches, never links or subdirectories. They land in `~/.local/state/claude-loadout/inbox/`. That inbox is outside every live memory dir, so host Claude never loads them before you review them. A session's `MEMORY.md` contributes only its new lines, each shown beside the memory it indexes.
@@ -112,8 +150,12 @@ The `CLAUDE_LOADOUT_*` path vars reach the session when they are set in the envi
 
 - `min stop`, a daemon shutdown or a crash runs no teardown hooks. That session's memories and transcripts stay in the box until you attach and detach, or destroy it.
 - Projects without an origin are backed up under `local/<slug>`, but nothing is loaded for them in a session.
+- A project whose `minimal.toml` declares no GitHub grant gets no state: the clone fails, activation logs it, and the session starts empty. Without the Claude secret, `claude` asks you to log in.
+- Under `proxy_env` the proxy refuses (`off_module` in `min box audit`) every HTTPS host that has no credential and is not in `[network.bep] no_proxy`, such as a plugin's remote MCP server or Claude Code's telemetry.
+- The session's git identity is a copy taken when `install.sh` ran. Re-run it after changing `user.name` or `user.email`.
 - `claude-state seed` takes a project only when one of its transcripts names a directory that still exists. Memory of a project with no transcripts left, or whose directory is gone, stays only in `~/.claude/projects`.
 - `~/.claude/settings.json` may be a symlink into a config repo. `install.sh` edits the file it points to, so commit the hook change in that repo.
 - Pending memories are untracked files in the clone, so `git clean` there deletes them.
+- When `seed` or `link` finds a host memory that differs from the repo copy, it keeps the host version beside it as `<name>.host-<slug>.md`, pending. `keep` publishes that as a separate file: to make the host version win, move it over `<name>.md` first, then review.
 - If `sync` refuses upstream, nothing is published until you resolve it. The message gives the commands for either case.
 - Commits made elsewhere to checked-out paths, such as a GitHub web merge that touches a top-level file, are also unsigned. Merge them by hand after reading them.

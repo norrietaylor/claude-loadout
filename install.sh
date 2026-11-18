@@ -137,6 +137,22 @@ dest=$(cd "$dest" && pwd)
 rsync -a --delete "$here/loadout/" "$dest/"
 echo "installed $dest"
 
+# The host's git author identity, for the session's commits (the loadout
+# patches it in). Only user.name and user.email: the rest of the host's
+# gitconfig (signing keys, credential helpers) names host-only paths.
+idf=$HOME/.config/claude-loadout/gitidentity
+name=$(git config --global --includes --get user.name || true)
+email=$(git config --global --includes --get user.email || true)
+if [ -n "$name" ] && [ -n "$email" ]; then
+    mkdir -p "$(dirname "$idf")"
+    rm -f "$idf"
+    git config --file "$idf" user.name "$name"
+    git config --file "$idf" user.email "$email"
+    echo "session git identity: $name <$email>"
+else
+    echo "note: no global git user.name/user.email; sessions commit as claude-session"
+fi
+
 if [ -n "$init" ]; then
     "$dest/bin/claude-state" init
 fi

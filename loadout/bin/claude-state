@@ -103,8 +103,7 @@ valid_rel() {
 
 # --- key ---------------------------------------------------------------------
 
-# The raw origin URL: `git remote get-url` applies insteadOf rewrites, and in
-# a session the broker rewrites github.com to itself.
+# The raw origin URL: `git remote get-url` applies insteadOf rewrites.
 normalize() {
     u=$1
     case $u in
