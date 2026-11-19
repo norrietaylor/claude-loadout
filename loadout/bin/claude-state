@@ -8,6 +8,11 @@
 #   repos/<key>/memory/*.md                key = normalized origin
 #   repos/<key>/transcripts/<uuid>.jsonl   (+ <uuid>/ sidecar dir)
 #   local/<slug>/memory/*.md               projects without an origin
+#   local/<slug>/transcripts/...           (tracked ones: claude-state track)
+#
+# A project's id is repos/<key> or local/<slug>. A session cannot see its
+# host path, so a tracked project without an origin carries its slug in
+# .claude/claude-state-id, written by `track`; only sessions read it.
 #
 # Host (Claude Code hooks): `pull` at SessionStart takes signed upstream and
 # imports what sessions sent on session/<name> branches; `push` at SessionEnd
@@ -127,6 +132,29 @@ key_of() {
     printf '%s\n' "$k"
 }
 
+valid_slug() { case $1 in ''|*[!A-Za-z0-9-]*) return 1 ;; esac; }
+valid_id() {
+    case $1 in
+        repos/*) valid_key "${1#repos/}" ;;
+        local/*) valid_slug "${1#local/}" ;;
+        *) return 1 ;;
+    esac
+}
+
+MARKER=.claude/claude-state-id
+
+# Session: the id of DIR, from its origin, else from its marker.
+project_id() {
+    if k=$(key_of "$1"); then printf 'repos/%s\n' "$k"; return 0; fi
+    [ -f "$1/$MARKER" ] && [ ! -L "$1/$MARKER" ] || return 1
+    s=$(head -n 1 "$1/$MARKER")
+    valid_slug "$s" || return 1
+    printf 'local/%s\n' "$s"
+}
+
+# Host: a project without an origin is tracked once index.json lists its slug.
+tracked() { jq -e --arg s "$1" '.local[$s]' "$(index_file)" >/dev/null 2>&1; }
+
 cmd_key() {
     d=${1:-}
     [ -n "$d" ] || d=$(git rev-parse --show-toplevel 2>/dev/null) || exit 1
@@ -241,10 +269,10 @@ repo_ready() {
     git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || { note "no state clone at $REPO (claude-state init)"; return 1; }
 }
 
-# publish KEY: copy the transcripts on stdin into repos/KEY/transcripts (new,
-# or extending the stored copy), then trim the key to the caps.
+# publish ID: copy the transcripts on stdin into ID/transcripts (new, or
+# extending the stored copy), then trim the project to the caps.
 publish() {
-    dest=$REPO/repos/$1/transcripts
+    dest=$REPO/$1/transcripts
     # TMPD comes from the caller: this runs at the end of a pipeline, in a
     # subshell, so a scratch dir made here would never be cleaned up.
     while IFS= read -r f; do
@@ -401,7 +429,7 @@ cmd_seed() {
         done
         awk -F '\t' -v k="$k" '$2 == k {print $3}' "$TMPD/sorted" | while IFS= read -r s; do
             transcripts_in "$PROJECTS/$s"
-        done | by_newest | cap_select | publish "$k"
+        done | by_newest | cap_select | publish "repos/$k"
     done
     awk -F '\t' '$2 == "-"' "$TMPD/sorted" | while IFS="$(printf '\t')" read -r _ _ s p; do
         index_jq --arg s "$s" --arg p "$p" '.local[$s] = ((.local[$s] // {}) + {path: $p})'
@@ -416,58 +444,69 @@ cmd_seed() {
 
 # --- host: pull ------------------------------------------------------------------
 
-# The key of the project a live session runs, from min's session list. A
-# destroyed session is no longer listed.
-session_key() {
+# The id of the project a live session runs, from min's session list: its
+# path here decides, never the session's marker. "-" for a project with no
+# origin that is not tracked. A destroyed session is no longer listed.
+session_id() {
     command -v min >/dev/null 2>&1 || return 1
     p=$(min session list --json 2>/dev/null | jq -r --arg n "$1" '
         [.sessions[]? | select((.name // "" | gsub("[^A-Za-z0-9_-]"; "_")) == $n)][0].project_path // empty') || return 1
     [ -n "$p" ] || return 1
-    key_of "$p" || echo -
+    if k=$(key_of "$p"); then echo "repos/$k"; return 0; fi
+    s=$(slug_for "$(cd "$p" 2>/dev/null && pwd -P || echo "$p")")
+    if tracked "$s"; then echo "local/$s"; else echo -; fi
 }
 
-# Import the transcripts a session branch changed for the session's own key
-# into the first clone of that key present on this host, /workbench rewritten
-# to its path. Returns 1 when the import is incomplete (no clone of the key
-# here, or over the PULL_MB budget): the branch must then stay for a later
-# pull.
+# Import the transcripts a session branch changed for the session's own
+# project into its dir on this host (the first clone present, for a key),
+# /workbench rewritten to its path. Returns 1 when the import is incomplete
+# (no clone here, or over the PULL_MB budget): the branch must then stay for
+# a later pull.
 import_branch() {
     ref=$1 name=$2
     base=$(g merge-base HEAD "$ref" 2>/dev/null) || return 0
     scratch
     # One diff per branch: ":m1 m2 sha1 sha2 X<TAB>path" -> "mode<TAB>sha<TAB>path".
-    g diff --raw --no-abbrev --no-renames --diff-filter=AM "$base" "$ref" -- repos/ \
+    g diff --raw --no-abbrev --no-renames --diff-filter=AM "$base" "$ref" -- repos/ local/ \
         | awk -F '\t' '{ split($1, a, " "); print a[2] "\t" a[4] "\t" $2 }' > "$TMPD/changed"
     # Trust: only the session's own project. A session min still lists names
-    # it; a destroyed one counts only if the branch touches a single key.
-    if k=$(session_key "$name"); then
-        # Its project path here has no origin (moved, or the remote was
-        # removed): which key is its own cannot be told, so wait.
-        [ "$k" != - ] || { note "$name: no origin for the session's project on this host"; return 1; }
+    # it; a destroyed one counts only if the branch touches a single project.
+    if id=$(session_id "$name"); then
+        # Its project path here has no origin and is not tracked (moved, or
+        # the remote was removed): which project is its own cannot be told.
+        [ "$id" != - ] || { note "$name: the session's project here has no origin and is not tracked"; return 1; }
     else
         cut -f3 "$TMPD/changed" | awk '{
-            p = substr($0, 7); i = index(p, "/memory/"); j = index(p, "/transcripts/")
-            if (i && (!j || i < j)) print substr(p, 1, i - 1); else if (j) print substr(p, 1, j - 1)
-        }' | sort -u > "$TMPD/keys"
-        if [ "$(wc -l < "$TMPD/keys" | tr -d ' ')" -ne 1 ]; then
-            [ ! -s "$TMPD/keys" ] || note "$name: session not listed and the branch touches several keys; no transcripts imported"
+            i = index($0, "/memory/"); j = index($0, "/transcripts/")
+            if (i && (!j || i < j)) print substr($0, 1, i - 1); else if (j) print substr($0, 1, j - 1)
+        }' | sort -u > "$TMPD/ids"
+        if [ "$(wc -l < "$TMPD/ids" | tr -d ' ')" -ne 1 ]; then
+            [ ! -s "$TMPD/ids" ] || note "$name: session not listed and the branch touches several projects; no transcripts imported"
             return 0
         fi
-        k=$(cat "$TMPD/keys")
+        id=$(cat "$TMPD/ids")
     fi
-    valid_key "$k" || { note "$name: ignored key '$k'"; return 0; }
-    pre=repos/$k/transcripts/
+    valid_id "$id" || { note "$name: ignored project '$id'"; return 0; }
+    pre=$id/transcripts/
     awk -F '\t' -v p="$pre" 'index($3, p) == 1' "$TMPD/changed" > "$TMPD/mine"
     [ -s "$TMPD/mine" ] || return 0
-    # Where to: the first clone of the key that exists on this host.
-    jq -r --arg k "$k" '.repos[$k] // {} | [.slugs // [], .paths // []] | transpose[] | @tsv' \
-        "$(index_file)" 2>/dev/null > "$TMPD/clones"
+    case $id in local/*)
+        tracked "${id#local/}" || { note "$name: $id is not tracked here; its transcripts are not imported"; return 0; } ;;
+    esac
+    # Where to: the first clone of the key that exists on this host, or the
+    # tracked project's own slug.
+    case $id in
+        repos/*) jq -r --arg k "${id#repos/}" '.repos[$k] // {} | [.slugs // [], .paths // []] | transpose[] | @tsv' \
+                     "$(index_file)" 2>/dev/null ;;
+        local/*) jq -r --arg s "${id#local/}" '.local[$s].path // empty | [$s, .] | @tsv' \
+                     "$(index_file)" 2>/dev/null ;;
+    esac > "$TMPD/clones"
     slug=; path=
     while IFS="$(printf '\t')" read -r s p; do
         case $s in ''|*[!A-Za-z0-9-]*) continue ;; esac
         [ -n "$p" ] && [ -d "$p" ] && { slug=$s; path=$p; break; }
     done < "$TMPD/clones"
-    [ -n "$slug" ] || { note "$name: no clone of $k on this host; session/$name left for later"; return 1; }
+    [ -n "$slug" ] || { note "$name: no clone of $id on this host; session/$name left for later"; return 1; }
     cut -f2 "$TMPD/mine" | g cat-file --batch-check='%(objectsize)' | paste - "$TMPD/mine" > "$TMPD/sized"
     budget=$((PULL_MB * MB)); taken=0; n=0; rc=0
     while IFS="$(printf '\t')" read -r s mode sha f; do
@@ -558,16 +597,58 @@ cmd_push() {
     case $slug in *[!A-Za-z0-9-]*) die "invalid slug '$slug'" ;; esac
     command -v jq >/dev/null || die "jq is required"
     repo_ready || exit 1
-    # Transcripts are stored only for projects with an origin.
-    k=$(key_of "$path") || { note "$path has no origin; transcripts are not published"; return 0; }
+    # Transcripts are stored for projects with an origin, and tracked ones.
+    if k=$(key_of "$path"); then
+        id=repos/$k
+    elif tracked "$slug"; then
+        id=local/$slug
+    else
+        note "$path has no origin and is not tracked (claude-state track); transcripts are not published"
+        return 0
+    fi
     mem setup --check || die "memory commits are not signed yet; run: claude-mem setup"
     lock 120 || die "another claude-state run holds $STATE/lock"
     mem sync || note "sync did not complete; publishing on top of the local clone"
-    scratch     # here, not in publish: that runs in a pipeline subshell
-    transcripts_in "$PROJECTS/$slug" | by_newest | cap_select | publish "$k"
-    index_primary "$k" "$slug" "$path" || die "could not update index.json"
-    commit_paths "claude-state: transcripts of $k" index.json "repos/$k/transcripts" || die "commit failed"
+    publish_project "$id" "$slug" "$path"
     mem sync || note "sync failed; commits are local in $REPO (claude-mem sync)"
+}
+
+# publish_project ID SLUG PATH: publish the slug's transcripts under ID,
+# record the project in index.json, and commit both.
+publish_project() {
+    scratch     # here, not in publish: that runs in a pipeline subshell
+    transcripts_in "$PROJECTS/$2" | by_newest | cap_select | publish "$1"
+    case $1 in
+        repos/*) index_primary "${1#repos/}" "$2" "$3" ;;
+        local/*) index_jq --arg s "$2" --arg p "$3" '.local[$s] = ((.local[$s] // {}) + {path: $p})' ;;
+    esac || die "could not update index.json"
+    # A project with no transcripts yet has no dir to name.
+    set -- "$1" index.json
+    [ -d "$REPO/$1/transcripts" ] && set -- "$1" index.json "$1/transcripts"
+    commit_paths "claude-state: transcripts of $1" "$2" ${3:+"$3"} || die "commit failed"
+}
+
+# --- host: track ------------------------------------------------------------------
+
+# Sync a project that has no origin: record it in index.json, write its slug
+# to its marker for sessions to read, link its memory dir and publish its
+# transcripts. From then on push publishes it like a repo.
+cmd_track() {
+    host_only track
+    command -v jq >/dev/null || die "jq is required"
+    repo_ready || exit 1
+    p=$(cd "${1:-.}" 2>/dev/null && pwd -P) || die "no such directory: ${1:-.}"
+    key_of "$p" >/dev/null && die "$p has a git origin; it syncs without tracking"
+    [ "$p" != "$(cd "$HOME" && pwd -P)" ] || die "will not track your home directory"
+    s=$(slug_for "$p")
+    mem setup --check || die "memory commits are not signed yet; run: claude-mem setup"
+    lock 120 || die "another claude-state run holds $STATE/lock"
+    mem sync || note "sync did not complete; tracking on top of the local clone"
+    mkdir -p "$p/.claude" && printf '%s\n' "$s" > "$p/$MARKER" || die "could not write $p/$MARKER"
+    mem link --commit "$s" || note "$s: memory link failed"
+    publish_project "local/$s" "$s" "$p"
+    mem sync || note "sync failed; commits are local in $REPO (claude-mem sync)"
+    echo "tracking $p as local/$s; its sessions load its memories and transcripts"
 }
 
 # --- session -----------------------------------------------------------------------
@@ -586,15 +667,16 @@ mf_has() { grep -qxF -- "$(printf '%s\t%s' "$2" "$3")" "$1" 2>/dev/null; }
 
 session_name() { printf '%s' "${MINIMAL_SESSION_NAME:-}" | sed 's/[^A-Za-z0-9_-]/_/g'; }
 
-# Copy the key's transcripts from the clone into -workbench, cwd rewritten
-# from every host path of the key to /workbench; only new files or files
-# that extend the session's copy.
+# Copy the project's transcripts from the clone into -workbench, cwd
+# rewritten from every host path of the project to /workbench; only new
+# files or files that extend the session's copy.
 session_import() {
-    k=$1
-    src=$REPO/repos/$k/transcripts
+    id=$1
+    src=$REPO/$id/transcripts
     [ -d "$src" ] || return 0
     scratch
-    jq -r --arg k "$k" '.repos[$k].paths[]? // empty' "$REPO/index.json" 2>/dev/null > "$TMPD/paths"
+    jq -r --arg id "$id" 'if ($id | startswith("repos/")) then .repos[$id[6:]].paths[]?
+                          else .local[$id[6:]].path end // empty' "$REPO/index.json" 2>/dev/null > "$TMPD/paths"
     set --
     while IFS= read -r p; do [ -z "$p" ] || set -- "$@" "$p"; done < "$TMPD/paths"
     n=0
@@ -613,7 +695,7 @@ session_import() {
                 && mf_set "$IMPORTED" "$u/$r" "$(g hash-object -- "$WB/$u/$r")"
         done
     done
-    echo "claude: transcripts: $n imported for $k"
+    echo "claude: transcripts: $n imported for $id"
 }
 
 cmd_session_activate() {
@@ -621,24 +703,26 @@ cmd_session_activate() {
     mkdir -p "$WB"
     url=$(cat "$REMOTE_FILE" 2>/dev/null) || url=
     [ -n "$url" ] || { echo "claude: no state remote ($REMOTE_FILE missing); starting without synced state"; return 0; }
-    k=$(key_of "$WORKBENCH") || { echo "claude: $WORKBENCH has no git origin; starting without synced state"; return 0; }
+    id=$(project_id "$WORKBENCH") || {
+        echo "claude: $WORKBENCH has no git origin and no $MARKER (claude-state track, on the host); starting without synced state"
+        return 0
+    }
     if [ ! -d "$REPO/.git" ]; then
         rm -rf "$REPO"
         # Blobs only for the sparse set; cone mode keeps top-level files
         # (index.json) too.
         if ! { git clone -q --filter=blob:none --no-checkout "$url" "$REPO" \
                 && g sparse-checkout init --cone \
-                && g sparse-checkout set "repos/$k" \
+                && g sparse-checkout set "$id" \
                 && g checkout -q; }; then
             rm -rf "$REPO"
             echo "claude: clone of the state remote failed; starting without synced state"
             return 0
         fi
     fi
-    jq -e --arg k "$k" '.repos[$k]' "$REPO/index.json" >/dev/null 2>&1 \
-        || echo "claude: no state for $k yet; starting empty"
+    [ -e "$REPO/$id" ] || echo "claude: no state for $id yet; starting empty"
     # Link even an empty dir: memories written here still reach the host.
-    target=$REPO/repos/$k/memory
+    target=$REPO/$id/memory
     mkdir -p "$target"
     if [ -d "$WB/memory" ] && [ ! -L "$WB/memory" ]; then
         if [ -n "$(ls -A "$WB/memory")" ]; then mv "$WB/memory" "$WB/memory.local.$$"; else rmdir "$WB/memory"; fi
@@ -647,14 +731,14 @@ cmd_session_activate() {
     git -C "$REPO" config user.email >/dev/null 2>&1 \
         || echo "claude: no git identity in the session; claude-mem keep will fail until one is set"
     # shellcheck disable=SC2012 # memory names are plain; this is a count
-    echo "claude: memory: repos/$k/memory ($(ls "$target" | wc -l | tr -d ' ') files)"
-    session_import "$k"
+    echo "claude: memory: $id/memory ($(ls "$target" | wc -l | tr -d ' ') files)"
+    session_import "$id"
 }
 
 cmd_session_attach() {
     session_only session-attach
     [ -d "$REPO/.git" ] || return 0
-    k=$(key_of "$WORKBENCH") || return 0
+    id=$(project_id "$WORKBENCH") || return 0
     name=$(session_name)
     if g fetch -q origin; then
         up=$(g rev-parse -q --verify '@{u}') || up=origin/main
@@ -668,10 +752,10 @@ cmd_session_attach() {
             # checkout (index.json, transcripts) is put back to main.
             g reset -q "$up"
             g checkout -q -- index.json 2>/dev/null
-            g checkout -q -- "repos/$k/transcripts" 2>/dev/null
-            g clean -fdq -- "repos/$k/transcripts" 2>/dev/null
+            g checkout -q -- "$id/transcripts" 2>/dev/null
+            g clean -fdq -- "$id/transcripts" 2>/dev/null
             scratch
-            awk -F '\t' -v p="repos/$k/memory/" 'index($1, p) == 1' "$PUSHED" > "$TMPD/sent"
+            awk -F '\t' -v p="$id/memory/" 'index($1, p) == 1' "$PUSHED" > "$TMPD/sent"
             while IFS="$(printf '\t')" read -r p h; do
                 [ "$(g hash-object -- "$REPO/$p" 2>/dev/null)" = "$h" ] || continue
                 if g cat-file -e "$up:$p" 2>/dev/null; then
@@ -692,7 +776,7 @@ cmd_session_attach() {
     else
         echo "claude: fetch of the state remote failed"
     fi
-    session_import "$k"
+    session_import "$id"
 }
 
 # Send the session's memories and new transcripts to session/<name>, stacked
@@ -702,7 +786,7 @@ cmd_session_attach() {
 cmd_session_push() {
     session_only session-push
     [ -d "$REPO/.git" ] || return 0
-    k=$(key_of "$WORKBENCH") || return 0
+    id=$(project_id "$WORKBENCH") || return 0
     name=$(session_name)
     [ -n "$name" ] || { echo "claude: MINIMAL_SESSION_NAME unset; nothing sent"; return 0; }
     # commit-tree needs an identity; the session may not have one.
@@ -712,8 +796,8 @@ cmd_session_push() {
     }
     scratch
     b=session/$name
-    mrel=repos/$k/memory
-    trel=repos/$k/transcripts
+    mrel=$id/memory
+    trel=$id/transcripts
     pending=
     [ -z "$(g status --porcelain=v1 -uall -- "$mrel" 2>/dev/null)" ] || pending=1
     # Transcripts the session wrote or extended and has not sent, newest
@@ -806,6 +890,7 @@ usage: claude-state <command>
   seed                 host: publish memories and recent transcripts of ~/.claude/projects
   pull [--hook]        host: take signed upstream, import session/* branches
   push [--hook]        host: publish this project's recent transcripts
+  track [DIR]          host: sync DIR (default .), a project with no git origin
   session-activate     session: clone, link memory, import transcripts
   session-attach       session: rebase onto the remote, import new transcripts
   session-push         session: send memories and new transcripts to session/<name>
@@ -821,6 +906,7 @@ case $cmd in
     seed)             cmd_seed ;;
     pull)             cmd_pull "$@" ;;
     push)             cmd_push "$@" ;;
+    track)            cmd_track "$@" ;;
     session-activate) cmd_session_activate ;;
     session-attach)   cmd_session_attach ;;
     session-push|session-teardown) cmd_session_push ;;

@@ -3,7 +3,9 @@
 #
 # Memories live in the state repo (claude-state) at
 #   $REPO/repos/<key>/memory/     key = normalized origin, e.g. github.com/o/r
-#   $REPO/local/<slug>/memory/    projects without an origin (host only)
+#   $REPO/local/<slug>/memory/    projects without an origin; in a session,
+#                                 only tracked ones (slug in /workbench's
+#                                 .claude/claude-state-id, claude-state track)
 # and Claude's own memory dir (~/.claude/projects/<slug>/memory, or
 # -workbench/memory inside a min session) is a symlink to it. Clones of one
 # repo share a key, so they share memories. Anything uncommitted there is
@@ -86,6 +88,11 @@ else
 fi
 SLUG=$(slug_for "$top")
 KEY=$(key_of "$top") || KEY=
+# A session's slug is -workbench; a tracked project names its host slug.
+if [ -z "$KEY" ] && [ -n "$IN_SESSION" ] && [ -f "$top/.claude/claude-state-id" ]; then
+    s=$(head -n 1 "$top/.claude/claude-state-id")
+    case $s in ''|*[!A-Za-z0-9-]*) ;; *) SLUG=$s ;; esac
+fi
 
 if [ -n "$KEY" ]; then REL=repos/$KEY/memory; else REL=local/$SLUG/memory; fi
 DIR=$REPO/$REL                  # project memory dir
@@ -95,7 +102,16 @@ IBX=$(inbox_dir "$ID")          # this project's review inbox
 
 need_repo() {
     [ -n "$REPO" ] || die "CLAUDE_LOADOUT_MEMORY_REPO is not set"
-    git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO is not a git repo"
+    git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 && return 0
+    # In a session the clone is made at activation, and only for a /workbench
+    # with a git origin; its absence is a reason, not a broken repo.
+    if [ -n "$IN_SESSION" ] && [ ! -e "$REPO" ]; then
+        if git -C /workbench config --get remote.origin.url >/dev/null 2>&1; then
+            die "this session has no synced state: activation could not clone the state remote (see the activation log)"
+        fi
+        die "this session has no synced state: /workbench has no git origin and is not tracked (claude-state track, on the host)"
+    fi
+    die "$REPO is not a git repo"
 }
 host_only() { [ -z "$IN_SESSION" ] || die "$1 is host-only"; }
 

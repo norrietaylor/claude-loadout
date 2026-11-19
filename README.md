@@ -84,21 +84,24 @@ If your session shell is bash rather than zsh, or doesn't put `~/.local/bin` fir
 ### Remote layout (branch `main`)
 
 ```
-index.json                              repo key -> host slugs and paths
+index.json                              repo key -> host slugs and paths; tracked slug -> path
 repos/<key>/memory/*.md                 key = normalized origin, e.g. github.com/owner/repo
 repos/<key>/transcripts/<uuid>.jsonl    (+ <uuid>/ sidecar dirs)
-local/<slug>/memory/*.md                projects with no origin: backed up only
+local/<slug>/memory/*.md                projects with no origin
+local/<slug>/transcripts/<uuid>.jsonl   tracked projects with no origin
 ```
 
-Clones of the same repo share one `repos/<key>`. On the host each project's `~/.claude/projects/<slug>/memory` is a symlink into the clone. A session finds its project by the origin of `/workbench`. A transcript keeps the cwd of whoever wrote it, and each reader rewrites it to its own path on import: `/workbench` in a session, the project path on the host.
+Clones of the same repo share one `repos/<key>`. On the host each project's `~/.claude/projects/<slug>/memory` is a symlink into the clone. A session finds its project by the origin of `/workbench`.
+
+A project with no origin syncs once you track it: `claude-state track <dir>` on the host. A session can't see its host path, so `track` writes the project's slug to `<dir>/.claude/claude-state-id`, and the session upload carries it to `/workbench`. Only sessions read that file. The host decides which project a session belongs to from the session's project path in `min session list`, and imports only into slugs that `index.json` lists. A transcript keeps the cwd of whoever wrote it, and each reader rewrites it to its own path on import: `/workbench` in a session, the project path on the host.
 
 ### Hooks
 
 | Side | Hook | Runs | Does |
 |---|---|---|---|
 | host | Claude Code `SessionStart` | `claude-state pull --hook` | Signed `claude-mem sync` of `main`. For each `session/*` branch: import its transcripts into the project's primary host slug, file its memories in the review inbox (`claude-mem recover`), and delete the branch. |
-| host | Claude Code `SessionEnd` | `claude-state push --hook` | In the background, publish the transcripts of the project you were in to `repos/<key>/transcripts` within the caps. Then make a signed commit and run `claude-mem sync`. |
-| session | `on_activate` | `claude-state session-activate` | Sparse clone of `repos/<key>` into `~/.claude-state`, link `-workbench/memory` to it, and copy in the transcripts. Also onboarding, opt-in trust and plugins. |
+| host | Claude Code `SessionEnd` | `claude-state push --hook` | In the background, publish the transcripts of the project you were in to `repos/<key>/transcripts` (or `local/<slug>/transcripts` for a tracked project) within the caps. Then make a signed commit and run `claude-mem sync`. |
+| session | `on_activate` | `claude-state session-activate` | Sparse clone of `repos/<key>` (or the tracked `local/<slug>`) into `~/.claude-state`, link `-workbench/memory` to it, and copy in the transcripts. Also onboarding, opt-in trust and plugins. |
 | session | `on_attach` | `claude-state session-attach` | Rebase the clone onto `origin/main` (pending memories survive), then copy in transcripts that are new or that extend the session's copy. |
 | session | `on_detach`, `on_destroy` | `claude-state session-teardown` | Force-push one commit holding the session's memories (kept and pending) and transcripts to `session/<name>`. |
 
@@ -118,7 +121,7 @@ A session gets your GitHub access through BEP's `github:user-token` grant, so it
 |---|---|---|
 | `CLAUDE_STATE_REPO` | `<gh user>/claude-state` | GitHub repo (`owner/name`) that `claude-state init` creates, private. |
 | `CLAUDE_STATE_DIR` | `~/.local/share/claude-state` | Host clone of the state remote. |
-| `CLAUDE_LOADOUT_HISTORY_MAX` / `_MB` | `20` / `80` | Transcripts kept per repo key: newest first, whichever cap is hit first. |
+| `CLAUDE_LOADOUT_HISTORY_MAX` / `_MB` | `20` / `80` | Transcripts kept per repo key or tracked project: newest first, whichever cap is hit first. |
 | `CLAUDE_LOADOUT_FILE_MB` | `50` | Largest single transcript stored. GitHub refuses files over 100 MB. |
 | `CLAUDE_LOADOUT_PULL_MB` | `512` | Most transcript data taken from one session branch. |
 | `CLAUDE_LOADOUT_SETTINGS` | `.config/minimal/loadouts/claude/settings.default.json` | Session `settings.json`, relative to `$HOME`. |
@@ -144,13 +147,16 @@ The `CLAUDE_LOADOUT_*` path vars reach the session when they are set in the envi
 | `claude-mem recover --session <name> \| --all` | host | Copy memories on `session/*` branches into the review inbox and delete the branches. |
 | `claude-state init` / `seed` | host | Create and clone the state remote, then seed it from `~/.claude/projects`. |
 | `claude-state pull` / `push` | host | What the host hooks run, for running by hand. |
+| `claude-state track [<dir>]` | host | Sync a project with no git origin (default: the current dir). Writes `<dir>/.claude/claude-state-id`, links its memory, and publishes its transcripts. |
 | `claude-state key [<dir>]` | both | The repo key for a directory's origin. |
 
 ## Caveats
 
 - `min stop`, a daemon shutdown or a crash runs no teardown hooks. That session's memories and transcripts stay in the box until you attach and detach, or destroy it.
-- Projects without an origin are backed up under `local/<slug>`, but nothing is loaded for them in a session.
+- A project without an origin gets its memories backed up under `local/<slug>`. Its transcripts are published, and sessions load its state, only after `claude-state track`. Tracking is opt-in because `~/.claude/projects` collects many throwaway directories (scripted runs, temp dirs). `seed` lists projects with no origin that have memories in `index.json`, so `push` publishes their transcripts too, but their sessions load nothing until you track them.
+- `track` identifies the project by its physical path (`pwd -P`). If you move the directory, its slug changes: run `track` again. The old `local/<slug>` stays on the remote.
 - A project whose `minimal.toml` declares no GitHub grant gets no state: the clone fails, activation logs it, and the session starts empty. Without the Claude secret, `claude` asks you to log in.
+- The grant's token reaches only repos in accounts where Minimal's GitHub App (`gominimal`) is installed. If the state remote is in an account without it, the clone fails with 403 "Write access to repository not granted". Install the app on that account, with access to the state repo.
 - Under `proxy_env` the proxy refuses (`off_module` in `min box audit`) every HTTPS host that has no credential and is not in `[network.bep] no_proxy`, such as a plugin's remote MCP server or Claude Code's telemetry.
 - The session's git identity is a copy taken when `install.sh` ran. Re-run it after changing `user.name` or `user.email`.
 - `claude-state seed` takes a project only when one of its transcripts names a directory that still exists. Memory of a project with no transcripts left, or whose directory is gone, stays only in `~/.claude/projects`.
