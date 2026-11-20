@@ -28,7 +28,7 @@ patches = [
   { dest = ".claude/output-styles/",  source = "~/$CLAUDE_LOADOUT_OUTPUT_STYLES" },
   { dest = ".claude/skills/",         source = "~/$CLAUDE_LOADOUT_SKILLS" },
   { dest = ".claude/skills/memories/", source = "$LOADOUT_ROOT/skills/memories" },
-  { dest = ".claude/statusline.sh",   source = "$LOADOUT_ROOT/statusline.sh" },
+  { dest = ".claude/statusline.sh",   source = "~/$CLAUDE_LOADOUT_STATUSLINE" },
   { dest = ".local/bin/",             source = "$LOADOUT_ROOT/bin/claude-*" },
   { dest = ".local/bin/",             source = "$LOADOUT_ROOT/session-bin/*" },
   { dest = ".config/claude-loadout/shellrc.sh", source = "$LOADOUT_ROOT/shellrc.sh" },
@@ -49,6 +49,7 @@ CLAUDE_LOADOUT_CLAUDE_MD     = { inherit = true, default = ".claude/CLAUDE.md" }
 CLAUDE_LOADOUT_SETTINGS      = { inherit = true, default = ".config/minimal/loadouts/claude/settings.default.json" }
 CLAUDE_LOADOUT_OUTPUT_STYLES = { inherit = true, default = ".claude/output-styles" }
 CLAUDE_LOADOUT_SKILLS        = { inherit = true, default = ".claude/skills" }
+CLAUDE_LOADOUT_STATUSLINE    = { inherit = true, default = ".config/minimal/loadouts/claude/statusline.sh" }
 # "1" pre-accepts the workspace trust prompt for /workbench.
 CLAUDE_LOADOUT_TRUST_WORKBENCH = { inherit = true, default = "" }
 

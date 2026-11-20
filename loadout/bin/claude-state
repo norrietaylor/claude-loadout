@@ -669,9 +669,11 @@ session_name() { printf '%s' "${MINIMAL_SESSION_NAME:-}" | sed 's/[^A-Za-z0-9_-]
 
 # Copy the project's transcripts from the clone into -workbench, cwd
 # rewritten from every host path of the project to /workbench; only new
-# files or files that extend the session's copy.
+# files or files that extend the session's copy. A second argument (attach)
+# skips the report when nothing was imported: attach output lands after the
+# shell prompt.
 session_import() {
-    id=$1
+    id=$1 quiet=${2:-}
     src=$REPO/$id/transcripts
     [ -d "$src" ] || return 0
     scratch
@@ -695,7 +697,7 @@ session_import() {
                 && mf_set "$IMPORTED" "$u/$r" "$(g hash-object -- "$WB/$u/$r")"
         done
     done
-    echo "claude: transcripts: $n imported for $id"
+    [ "$n" = 0 ] && [ -n "$quiet" ] || echo "claude: transcripts: $n imported for $id"
 }
 
 cmd_session_activate() {
@@ -746,7 +748,7 @@ cmd_session_attach() {
         # discard decisions win for what was sent. Back to main's commits,
         # and every sent memory not edited since back to main's version (or
         # gone, if main lacks it); later edits stay pending.
-        if [ -n "$name" ] && [ -s "$PUSHED" ] \
+        if [ -n "$name" ] && awk -F '\t' -v p="$id/memory/" 'index($1, p) == 1 { f = 1 } END { exit !f }' "$PUSHED" 2>/dev/null \
             && heads=$(g ls-remote --heads origin "refs/heads/session/$name") && [ -z "$heads" ]; then
             # Mixed, so memory edits survive; then everything else in the
             # checkout (index.json, transcripts) is put back to main.
@@ -776,7 +778,7 @@ cmd_session_attach() {
     else
         echo "claude: fetch of the state remote failed"
     fi
-    session_import "$id"
+    session_import "$id" quiet
 }
 
 # Send the session's memories and new transcripts to session/<name>, stacked

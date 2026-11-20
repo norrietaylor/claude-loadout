@@ -127,6 +127,7 @@ A session gets your GitHub access through BEP's `github:user-token` grant, so it
 | `CLAUDE_LOADOUT_SETTINGS` | `.config/minimal/loadouts/claude/settings.default.json` | Session `settings.json`, relative to `$HOME`. |
 | `CLAUDE_LOADOUT_SKILLS` | `.claude/skills` | Skills dir. Symlinks are not followed, so point this at the real directory if yours is a symlink farm. |
 | `CLAUDE_LOADOUT_OUTPUT_STYLES` | `.claude/output-styles` | Output styles dir. |
+| `CLAUDE_LOADOUT_STATUSLINE` | `.config/minimal/loadouts/claude/statusline.sh` | Session `~/.claude/statusline.sh`, which settings' `statusLine` runs. The default is the loadout's own, which counts memories waiting for review; to show that count in yours, count the lines `claude-mem status --porcelain` prints. Yours runs in the box, so it can use only `bash`, `jq`, `git` and what your packages add. |
 | `CLAUDE_LOADOUT_CLAUDE_MD` | `.claude/CLAUDE.md` | User `CLAUDE.md`. |
 | `CLAUDE_LOADOUT_TRUST_WORKBENCH` | unset | `1` pre-accepts the workspace trust prompt for `/workbench`. That lets the project's own `.claude` hooks and MCP servers run unprompted with the session's credentials, so set it only if you activate projects you trust. |
 | `CLAUDE_LOADOUT_SIGNING_KEY` | `~/.ssh/id_ed25519.pub` | Default key for `claude-mem setup`. |
