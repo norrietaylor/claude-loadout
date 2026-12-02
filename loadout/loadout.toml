@@ -43,7 +43,7 @@ patches = [
   { dest = ".config/claude-loadout/gitidentity", source = "~/.config/claude-loadout/gitidentity" },
 ]
 
-[vars]
+[env_vars]
 CLAUDE_LOADOUT_IN_SESSION    = "1"
 CLAUDE_LOADOUT_CLAUDE_MD     = { inherit = true, default = ".claude/CLAUDE.md" }
 CLAUDE_LOADOUT_SETTINGS      = { inherit = true, default = ".config/minimal/loadouts/claude/settings.default.json" }
@@ -62,6 +62,6 @@ description = "claude: take memories and transcripts the host published since ac
 on_attach = { type = "external", value = "./hooks/on-attach.sh", timeout = 120 }
 
 [[lifecycle_hooks]]
-description = "claude: send session memories and transcripts to session/<name>"
+description = "claude: send session memories and transcripts to session/<box id>"
 on_detach  = { type = "external", value = "./hooks/on-teardown.sh", timeout = 45 }
 on_destroy = { type = "external", value = "./hooks/on-teardown.sh", timeout = 45 }

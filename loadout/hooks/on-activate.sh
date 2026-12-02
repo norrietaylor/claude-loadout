@@ -70,4 +70,20 @@ if [ -f "$settings" ] && command -v claude >/dev/null 2>&1; then
     done
 fi
 
+# --- send state when Claude Code exits. Leaving the box by exiting its shell
+# runs no lifecycle hook, and `min box rm` of a stopped or exited box sends
+# nothing, so work since the last detach would otherwise stay in the box.
+if [ -x "$cs" ]; then
+    [ -s "$settings" ] || echo '{}' > "$settings"
+    cmd="$cs session-push >/dev/null 2>&1 || true"
+    if jq --arg c "$cmd" '
+        if [.hooks.SessionEnd[]?.hooks[]?.command] | index($c) then .
+        else .hooks.SessionEnd = (.hooks.SessionEnd // []) + [{hooks: [{type: "command", command: $c, timeout: 30}]}] end
+    ' "$settings" > "$settings.tmp"; then
+        mv "$settings.tmp" "$settings"
+    else
+        rm -f "$settings.tmp"; say "could not add the SessionEnd push to $settings"
+    fi
+fi
+
 exit 0

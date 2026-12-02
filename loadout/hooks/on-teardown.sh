@@ -1,5 +1,5 @@
 # Detach and destroy: nobody may come back to review, so send this session's
-# memories (kept and still pending) and transcripts to session/<name> on the
+# memories (kept and still pending) and transcripts to session/<box id> on the
 # state remote, where the host's next `claude-state pull` picks them up.
 # Best effort; teardown never blocks on it.
 export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=15

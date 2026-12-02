@@ -15,7 +15,7 @@
 # .claude/claude-state-id, written by `track`; only sessions read it.
 #
 # Host (Claude Code hooks): `pull` at SessionStart takes signed upstream and
-# imports what sessions sent on session/<name> branches; `push` at SessionEnd
+# imports what sessions sent on session/<box id> branches; `push` at SessionEnd
 # publishes the project's transcripts. Session (loadout lifecycle hooks):
 # `session-activate`, `session-attach`, `session-teardown`.
 #
@@ -445,13 +445,22 @@ cmd_seed() {
 
 # --- host: pull ------------------------------------------------------------------
 
-# The id of the project a live session runs, from min's session list: its
-# path here decides, never the session's marker. "-" for a project with no
-# origin that is not tracked. A destroyed session is no longer listed.
-session_id() {
+# min's session boxes, listed once per pull: every state, since only
+# `min box rm` (or prune) removes a box. Stdout only; min puts hints on stderr.
+BOXES=
+list_boxes() {
     command -v min >/dev/null 2>&1 || return 1
-    p=$(min session list --json 2>/dev/null | jq -r --arg n "$1" '
-        [.sessions[]? | select((.name // "" | gsub("[^A-Za-z0-9_-]"; "_")) == $n)][0].project_path // empty') || return 1
+    scratch
+    BOXES=$TMPD/boxes
+    min session list --all -o json 2>/dev/null > "$BOXES.raw" \
+        && jq -e 'type == "array"' "$BOXES.raw" >/dev/null 2>&1 && mv "$BOXES.raw" "$BOXES"
+}
+
+# The id of the project the box with this id runs, from the box list: its
+# path here decides, never the session's marker. "-" for a project with no
+# origin that is not tracked. A removed box is no longer listed.
+session_id() {
+    p=$(jq -r --arg i "$1" '[.[] | select(.id == $i)][0].project // empty' "$BOXES") || return 1
     [ -n "$p" ] || return 1
     if k=$(key_of "$p"); then echo "repos/$k"; return 0; fi
     s=$(slug_for "$(cd "$p" 2>/dev/null && pwd -P || echo "$p")")
@@ -470,8 +479,8 @@ import_branch() {
     # One diff per branch: ":m1 m2 sha1 sha2 X<TAB>path" -> "mode<TAB>sha<TAB>path".
     g diff --raw --no-abbrev --no-renames --diff-filter=AM "$base" "$ref" -- repos/ local/ \
         | awk -F '\t' '{ split($1, a, " "); print a[2] "\t" a[4] "\t" $2 }' > "$TMPD/changed"
-    # Trust: only the session's own project. A session min still lists names
-    # it; a destroyed one counts only if the branch touches a single project.
+    # Trust: only the session's own project. A box min still lists names
+    # it; a removed one counts only if the branch touches a single project.
     if id=$(session_id "$name"); then
         # Its project path here has no origin and is not tracked (moved, or
         # the remote was removed): which project is its own cannot be told.
@@ -482,7 +491,7 @@ import_branch() {
             if (i && (!j || i < j)) print substr($0, 1, i - 1); else if (j) print substr($0, 1, j - 1)
         }' | sort -u > "$TMPD/ids"
         if [ "$(wc -l < "$TMPD/ids" | tr -d ' ')" -ne 1 ]; then
-            [ ! -s "$TMPD/ids" ] || note "$name: session not listed and the branch touches several projects; no transcripts imported"
+            [ ! -s "$TMPD/ids" ] || note "$name: box not listed and the branch touches several projects; no transcripts imported"
             return 0
         fi
         id=$(cat "$TMPD/ids")
@@ -553,6 +562,12 @@ cmd_pull() {
     [ -d "$REPO/.git" ] || { note "no state clone at $REPO (claude-state init)"; [ -n "$hook" ] && exit 0; exit 1; }
     if ! lock 10; then note "another claude-state run holds $STATE/lock; skipped"; exit 0; fi
     mem sync || note "sync did not complete"
+    # Without the list every box would look removed, and its branch be
+    # judged by what it claims instead of by where the box runs.
+    if ! list_boxes; then
+        note "could not list min sessions (min session list); session branches left for later"
+        exit 0
+    fi
     if ! g fetch -q --prune origin "+refs/heads/session/*:refs/remotes/origin/session/*"; then
         note "fetch failed; session branches not imported"
         exit 0
@@ -666,7 +681,17 @@ mf_set() {
 }
 mf_has() { grep -qxF -- "$(printf '%s\t%s' "$2" "$3")" "$1" 2>/dev/null; }
 
-session_name() { printf '%s' "${MINIMAL_SESSION_NAME:-}" | sed 's/[^A-Za-z0-9_-]/_/g'; }
+# The box id names the session branch: a name can change (min box rename)
+# and be reused after rm, an id cannot. Hooks see MINIMAL_SESSION_ID; other
+# box processes (Claude Code, claude-mem keep) only the name, so activation
+# records the id.
+BOX_ID_FILE=$HOME/.config/claude-loadout/box-id
+box_id() {
+    i=${MINIMAL_SESSION_ID:-}
+    [ -n "$i" ] || i=$(cat "$BOX_ID_FILE" 2>/dev/null) || i=
+    case $i in ''|*[!0-9a-fA-F-]*) return 1 ;; esac
+    printf '%s' "$i"
+}
 
 # Copy the project's transcripts from the clone into -workbench, cwd
 # rewritten from every host path of the project to /workbench; only new
@@ -704,6 +729,10 @@ session_import() {
 cmd_session_activate() {
     session_only session-activate
     mkdir -p "$WB"
+    if [ -n "${MINIMAL_SESSION_ID:-}" ] && i=$(box_id); then
+        mkdir -p "${BOX_ID_FILE%/*}" && printf '%s\n' "$i" > "$BOX_ID_FILE" \
+            || echo "claude: could not record the box id; claude-mem keep will not send"
+    fi
     url=$(cat "$REMOTE_FILE" 2>/dev/null) || url=
     [ -n "$url" ] || { echo "claude: no state remote ($REMOTE_FILE missing); starting without synced state"; return 0; }
     id=$(project_id "$WORKBENCH") || {
@@ -742,15 +771,15 @@ cmd_session_attach() {
     session_only session-attach
     [ -d "$REPO/.git" ] || return 0
     id=$(project_id "$WORKBENCH") || return 0
-    name=$(session_name)
+    bid=$(box_id) || bid=
     if g fetch -q origin; then
         up=$(g rev-parse -q --verify '@{u}') || up=origin/main
-        # The host consumed session/<name> (recover deletes it): its keep and
+        # The host consumed session/<box id> (recover deletes it): its keep and
         # discard decisions win for what was sent. Back to main's commits,
         # and every sent memory not edited since back to main's version (or
         # gone, if main lacks it); later edits stay pending.
-        if [ -n "$name" ] && awk -F '\t' -v p="$id/memory/" 'index($1, p) == 1 { f = 1 } END { exit !f }' "$PUSHED" 2>/dev/null \
-            && heads=$(g ls-remote --heads origin "refs/heads/session/$name") && [ -z "$heads" ]; then
+        if [ -n "$bid" ] && awk -F '\t' -v p="$id/memory/" 'index($1, p) == 1 { f = 1 } END { exit !f }' "$PUSHED" 2>/dev/null \
+            && heads=$(g ls-remote --heads origin "refs/heads/session/$bid") && [ -z "$heads" ]; then
             # Mixed, so memory edits survive; then everything else in the
             # checkout (index.json, transcripts) is put back to main.
             g reset -q "$up"
@@ -770,7 +799,7 @@ cmd_session_attach() {
             # Transcript entries stay, so those are not sent again.
             awk -F '\t' '$1 !~ /^(repos\/.*|local\/[^\/]*)\/memory\//' "$PUSHED" > "$PUSHED.tmp" \
                 && mv "$PUSHED.tmp" "$PUSHED"
-            echo "claude: the host took session/$name; sent memories now follow its review"
+            echo "claude: the host took session/$bid; sent memories now follow its review"
         fi
         if ! g rebase -q --autostash "$up" >/dev/null 2>&1; then
             g rebase --abort >/dev/null 2>&1
@@ -782,7 +811,7 @@ cmd_session_attach() {
     session_import "$id" quiet
 }
 
-# Send the session's memories and new transcripts to session/<name>, stacked
+# Send the session's memories and new transcripts to session/<box id>, stacked
 # on the branch's tip while it exists (else on HEAD), fast-forward only: the
 # host may be reading the branch, and a push only ever adds to it. Run by the
 # teardown hooks and by claude-mem keep/stash in the session.
@@ -790,15 +819,16 @@ cmd_session_push() {
     session_only session-push
     [ -d "$REPO/.git" ] || return 0
     id=$(project_id "$WORKBENCH") || return 0
-    name=$(session_name)
-    [ -n "$name" ] || { echo "claude: MINIMAL_SESSION_NAME unset; nothing sent"; return 0; }
+    bid=$(box_id) || { echo "claude: no box id (MINIMAL_SESSION_ID unset, none recorded at activation); nothing sent"; return 0; }
+    # The human name, for commit messages only.
+    name=${MINIMAL_SESSION_NAME:-$bid}
     # commit-tree needs an identity; the session may not have one.
     g config user.email >/dev/null 2>&1 || {
         export GIT_AUTHOR_NAME=claude-session GIT_AUTHOR_EMAIL=session@localhost
         export GIT_COMMITTER_NAME=claude-session GIT_COMMITTER_EMAIL=session@localhost
     }
     scratch
-    b=session/$name
+    b=session/$bid
     mrel=$id/memory
     trel=$id/transcripts
     pending=
@@ -896,7 +926,7 @@ usage: claude-state <command>
   track [DIR]          host: sync DIR (default .), a project with no git origin
   session-activate     session: clone, link memory, import transcripts
   session-attach       session: rebase onto the remote, import new transcripts
-  session-push         session: send memories and new transcripts to session/<name>
+  session-push         session: send memories and new transcripts to session/<box id>
   session-teardown     same as session-push
 repo: $REPO
 EOF

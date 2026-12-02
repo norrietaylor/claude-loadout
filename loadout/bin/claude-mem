@@ -16,7 +16,7 @@
 # instead the host signs its commits, and `sync` refuses any upstream commit
 # to a checked-out path that is not signed by a key in the host-only
 # allowed-signers file. Inside a session, `keep` commits locally and sends
-# the result to session/<name>. `recover` on the host copies the memories on
+# the result to session/<box id>. `recover` on the host copies the memories on
 # those branches into an inbox outside every live memory dir, and `review`
 # there decides what reaches the repo.
 #
@@ -338,7 +338,7 @@ cmd_review() {
 }
 
 # Session: send kept and pending memories (and transcripts) to
-# session/<name>. claude-state owns that branch and stacks each push on the
+# session/<box id>. claude-state owns that branch and stacks each push on the
 # last, so this only hands over to it.
 cmd_stash() {
     need_repo
@@ -396,13 +396,13 @@ cmd_recover() {
     case ${1:-} in
         --all) pat=refs/remotes/origin/session ;;
         --session)
-            [ -n "${2:-}" ] || die "usage: claude-mem recover --session <name> | --all"
+            [ -n "${2:-}" ] || die "usage: claude-mem recover --session <box id> | --all"
             pat=refs/remotes/origin/session/$(printf '%s' "$2" | sed 's/[^A-Za-z0-9_-]/_/g') ;;
-        *) die "usage: claude-mem recover --session <name> | --all" ;;
+        *) die "usage: claude-mem recover --session <box id> | --all" ;;
     esac
     g fetch -q --prune origin "+refs/heads/session/*:refs/remotes/origin/session/*" 2>/dev/null || return 0
-    # for-each-ref matches a pattern whole or up to a slash, so a session
-    # name never matches another that merely starts with it.
+    # for-each-ref matches a pattern whole or up to a slash, so a box id
+    # never matches another that merely starts with it.
     for ref in $(g for-each-ref --format='%(refname)' "$pat"); do
         b=${ref#refs/remotes/origin/}
         base=$(g merge-base HEAD "$ref" 2>/dev/null) \
@@ -560,8 +560,8 @@ usage: claude-mem <command>
   keep [--no-push] <file>...|--all   host: commit and publish; session: commit and send to the host
   discard <file>...|--all       drop pending memories (and their index lines)
   review [--if-pending]         interactive keep/discard
-  stash                         session: claude-state session-push (memories to session/<name>)
-  recover --session <name>|--all  host: copy memories on session/* branches into the review inbox, delete them
+  stash                         session: claude-state session-push (memories to session/<box id>)
+  recover --session <id>|--all  host: copy memories on session/* branches into the review inbox, delete them
   sync                          host: take signed upstream commits, publish local ones
   setup [<key.pub>]             host: sign memory commits with an SSH key and trust it
   setup --check                 host: exit 0 if memory commits are signed, else 1 (silent)
