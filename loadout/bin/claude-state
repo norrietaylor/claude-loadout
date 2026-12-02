@@ -69,7 +69,7 @@ cleanup() {
     [ -z "$LOCKED" ] || rmdir "$STATE/lock" 2>/dev/null
 }
 trap cleanup EXIT
-trap 'exit 1' INT TERM HUP
+trap 'exit 1' INT TERM HUP PIPE
 scratch() { [ -n "$TMPD" ] || TMPD=$(mktemp -d) || die "mktemp failed"; }
 
 # Host: pull and push touch the same clone and may run from several Claude
@@ -257,7 +257,8 @@ install_if_extends() {
     case $2 in *.jsonl)
         t=$(stamp "$2" | cut -c1-19)
         case $t in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9])
-            TZ=UTC touch -d "$t" "$2" 2>/dev/null ;;
+            # A space, not T: BusyBox touch rejects the T.
+            TZ=UTC touch -d "${t%T*} ${t#*T}" "$2" 2>/dev/null ;;
         esac ;;
     esac
     return 0
