@@ -560,7 +560,8 @@ cmd_pull() {
     fi
     command -v jq >/dev/null || { note "jq is required"; [ -n "$hook" ] && exit 0; exit 1; }
     [ -d "$REPO/.git" ] || { note "no state clone at $REPO (claude-state init)"; [ -n "$hook" ] && exit 0; exit 1; }
-    if ! lock 10; then note "another claude-state run holds $STATE/lock; skipped"; exit 0; fi
+    # Sessions started together each run this hook: the first one syncs for all.
+    if ! lock "${hook:-10}"; then note "another claude-state run holds $STATE/lock; skipped"; exit 0; fi
     mem sync || note "sync did not complete"
     # Without the list every box would look removed, and its branch be
     # judged by what it claims instead of by where the box runs.

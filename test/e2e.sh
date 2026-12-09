@@ -199,4 +199,39 @@ HOME=$SE3 XDG_STATE_HOME= XDG_CONFIG_HOME= CLAUDE_LOADOUT_IN_SESSION=1 CLAUDE_ST
 check "repo session imported transcript" grep -q "\"cwd\":\"$W3\"" "$SE3/.claude/projects/-workbench/$U5.jsonl"
 check "repo session memory link" [ "$(readlink "$SE3/.claude/projects/-workbench/memory")" = "$SE3/.claude-state/repos/github.com/x/y/memory" ]
 
+echo "== sync after a rebase killed behind its autostash"
+SM=$H/state/local/$S/memory
+echo "pending edit" >> "$SM/foo.md"
+st=$(git -C "$H/state" stash create)
+git -C "$H/state" reset -q --hard
+mkdir "$H/state/.git/rebase-merge" && echo "$st" > "$H/state/.git/rebase-merge/autostash"
+(cd "$P" && host sh "$SRC/claude-mem" sync) && ok "sync completes" || bad "sync completes"
+check "rebase marker gone" [ ! -e "$H/state/.git/rebase-merge" ]
+check "pending edit restored" grep -q "pending edit" "$SM/foo.md"
+git -C "$H/state" checkout -q -- "local/$S/memory/foo.md"
+
+echo "== sync with a pending edit and nothing to take does not rebase"
+echo "pending edit" >> "$SM/foo.md"
+realgit=$(command -v git)
+cat > "$T/bin/git" <<EOF
+#!/bin/sh
+for a; do [ "\$a" != rebase ] || { echo rebase >> "$T/rebased"; break; }; done
+exec "$realgit" "\$@"
+EOF
+chmod +x "$T/bin/git"
+(cd "$P" && host sh "$SRC/claude-mem" sync) && ok "sync completes" || bad "sync completes"
+rm -f "$T/bin/git"
+check "no rebase ran" [ ! -e "$T/rebased" ]
+check "pending edit kept" grep -q "pending edit" "$SM/foo.md"
+git -C "$H/state" checkout -q -- "local/$S/memory/foo.md"
+
+echo "== hook pull while another run holds the lock"
+mkdir -p "$H/.local/state/claude-loadout/lock"
+t0=$(date +%s)
+host sh "$SRC/claude-state" pull --hook < /dev/null
+t1=$(date +%s)
+rmdir "$H/.local/state/claude-loadout/lock"
+check "returns at once" [ $((t1 - t0)) -le 2 ]
+check "logged as skipped" grep -q 'holds .*lock; skipped' "$H/.local/state/claude-loadout/pull.log"
+
 [ "$fail" = 0 ] && echo "ALL OK" || { echo "FAILURES"; exit 1; }

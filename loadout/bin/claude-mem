@@ -430,10 +430,27 @@ checked_out_paths() {
 
 # Host: take upstream only if every new commit touching a checked-out path is
 # signed by an allowed key, then publish local commits.
+# A rebase killed behind its autostash (a hook timeout does this) leaves a
+# marker dir that fails every later rebase, and the pending memories in a
+# stash nothing restores. Put them back and drop the marker. A rebase stopped
+# anywhere else is left for its owner.
+unstrand() {
+    gd=$(g rev-parse --absolute-git-dir) || return 1
+    for d in "$gd/rebase-merge" "$gd/rebase-apply"; do
+        [ -d "$d" ] || continue
+        [ "$(ls -A "$d")" = autostash ] || { note "a rebase is in progress in $REPO; finish or abort it"; return 1; }
+        g stash apply -q "$(cat "$d/autostash")" >/dev/null 2>&1 \
+            || { note "could not restore the stash $(cat "$d/autostash") a killed rebase left in $REPO"; return 1; }
+        rm -rf "$d"
+        note "restored pending memories a killed rebase had stashed"
+    done
+}
+
 cmd_sync() {
     need_repo
     host_only sync
     signing_ready || { note "memory commits are not signed yet; run: claude-mem setup"; return 1; }
+    unstrand || return 1
     g fetch -q origin || { note "fetch failed; nothing synced"; return 1; }
     up=$(g rev-parse -q --verify '@{u}') || { note "no upstream branch in $REPO"; return 1; }
     set --
@@ -449,8 +466,16 @@ EOF
         note "if not, put the remote back: git -C $REPO push --force-with-lease=HEAD:$up origin HEAD"
         return 1
     fi
-    g rebase -q --autostash "$up" >/dev/null 2>&1 \
-        || { g rebase --abort >/dev/null 2>&1; note "rebase onto $up failed; resolve in $REPO"; return 1; }
+    # Rebase only when both sides have commits: it is the one step that moves
+    # pending memories out of the working tree.
+    if g merge-base --is-ancestor "$up" HEAD; then
+        :
+    elif g merge-base --is-ancestor HEAD "$up" && g merge -q --ff-only "$up" >/dev/null 2>&1; then
+        :
+    else
+        g rebase -q --autostash "$up" >/dev/null 2>&1 \
+            || { g rebase --abort >/dev/null 2>&1; note "rebase onto $up failed; resolve in $REPO"; return 1; }
+    fi
     g push -q 2>/dev/null || { note "push failed; commits are local in $REPO (claude-mem sync)"; return 1; }
 }
 
